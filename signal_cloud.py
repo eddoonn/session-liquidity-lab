@@ -12,6 +12,7 @@ import pandas as pd
 import requests
 
 from signal_delivery import delivery, pretty, valid_hook
+from signal_health import stale_report
 from signals import DAY, HOUR, MIN, MODES, History, monitor, stream, utc
 
 HANDOFF = DAY + 2 * HOUR + 45 * MIN
@@ -98,6 +99,43 @@ class WindowStop(threading.Event):
         )
 
 
+class QuoteGuard:
+    """Watch for both repeated reconnects and a blocked price loop."""
+
+    def __init__(self, hook, phase, start, send=delivery):
+        self.hook = hook
+        self.phase = phase
+        self.last = start
+        self.send = send
+        self.down = False
+        self.failed = False
+
+    def check(self, now):
+        age = now - self.last
+        if not self.down and age >= 5 * MIN:
+            self.down = True
+            message = (
+                "Feed unavailable for 5 minutes. Signals may be missed. "
+                "The market may be closed or data may be delayed."
+            )
+        elif self.down and age <= pd.Timedelta(seconds=30):
+            self.down = False
+            message = "Fresh quotes restored. Earlier entries will not be replayed."
+        else:
+            return
+        run_id = os.getenv("GITHUB_RUN_ID", "")
+        link = f"https://github.com/eddoonn/session-liquidity-lab/actions/runs/{run_id}"
+        text = f"**MONITOR · USD/JPY · {self.phase}**\n{message}\n{now:%d %b %H:%M} UTC · <{link}>"
+        print(message, flush=True)
+        if self.send(self.hook, text) != "Discord accepted the message":
+            self.failed = True
+            print("Health notification unconfirmed.", flush=True)
+
+    def run(self, stop):
+        while not stop.wait(15) and not stop.is_set():
+            self.check(utc())
+
+
 def watch(hook, phase, root):
     day = window(phase, utc())
     if day is None:
@@ -105,6 +143,7 @@ def watch(hook, phase, root):
             "Scheduled job arrived outside its window. No alerts generated."
         )
     stop = WindowStop(day + (HANDOFF if phase == "early" else FLAT))
+    guard = QuoteGuard(hook, phase, max(utc(), day + 22 * HOUR))
     observed = False
     healthy = False
     previous = None
@@ -121,6 +160,7 @@ def watch(hook, phase, root):
                 healthy = True
                 stop.set()
             elif x.startswith("Armed"):
+                guard.last = utc()
                 if previous != "armed":
                     print("Streaming and checking first touch.", flush=True)
                 previous = "armed"
@@ -139,7 +179,15 @@ def watch(hook, phase, root):
             stop.set()
 
     print("Worker online", phase, flush=True)
-    monitor(root, lambda: MODES[0], emit, stop)
+    thread = threading.Thread(target=guard.run, args=(stop,), daemon=True)
+    thread.start()
+    try:
+        monitor(root, lambda: MODES[0], emit, stop)
+    finally:
+        stop.set()
+        thread.join(timeout=20)
+    if guard.failed:
+        raise SystemExit("Could not confirm a Discord health notification.")
     if not healthy:
         raise SystemExit("Worker ended without confirmed quote coverage.")
     if phase == "late" and observed:
@@ -168,6 +216,22 @@ def main():
         elif mode == "check":
             check(hook, Path(tmp))
         else:
+            now = utc()
+            day = window(mode, now)
+            if (
+                mode == "early"
+                and day is not None
+                and day.weekday() == 0
+                and stale_report(now.to_pydatetime())
+            ):
+                result = delivery(
+                    hook,
+                    "**MONITOR WARNING · USD/JPY**\nThe GitHub health report is "
+                    "missing, invalid or at least 42 days old. Check scheduled runs "
+                    "before GitHub's 60-day inactivity cutoff.\n"
+                    "<https://github.com/eddoonn/session-liquidity-lab/actions/workflows/usdjpy-health.yml>",
+                )
+                print("Report freshness warning.", result, flush=True)
             watch(hook, mode, Path(tmp))
 
 

@@ -1,0 +1,110 @@
+name: USDJPY monitor health
+on:
+  workflow_run:
+    workflows: [USDJPY demo signals]
+    branches: [main]
+    types: [completed]
+  schedule:
+    # Allow 17 and 31 minutes for startup, before 22:00 and the 02:45 handoff.
+    - cron: '54 21 * * 1-4'
+    - cron: '14 2 * * 2-5'
+    - cron: '17 12 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Audit without posting or publish a health report if due
+        type: choice
+        required: true
+        default: audit
+        options: [audit, report]
+
+permissions: {}
+
+jobs:
+  inspect:
+    if: >-
+      github.repository == 'eddoonn/session-liquidity-lab' && github.ref == 'refs/heads/main' &&
+      (inputs.mode == 'audit' || github.event.schedule == '54 21 * * 1-4' || github.event.schedule == '14 2 * * 2-5')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      problem: ${{ steps.inspect.outputs.problem }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest test_health
+      - id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIFT: ${{ github.event.schedule == '54 21 * * 1-4' && 'early' || github.event.schedule == '14 2 * * 2-5' && 'late' || 'audit' }}
+        run: python3 signal_health.py "$SHIFT"
+
+  report:
+    if: >-
+      github.repository == 'eddoonn/session-liquidity-lab' && github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '17 12 * * 0' || inputs.mode == 'report')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: usdjpy-health-report
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest test_health
+      - name: Publish aggregated run counts when due
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 signal_health.py report
+
+  notify:
+    # This job only uses GitHub event metadata. No checkout, trading code or pip.
+    needs: [inspect, report]
+    if: >-
+      always() && github.repository == 'eddoonn/session-liquidity-lab' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.conclusion != 'success') ||
+       (github.event_name == 'schedule' &&
+        (contains(fromJSON('["failure","cancelled"]'), needs.inspect.result) ||
+         contains(fromJSON('["failure","cancelled"]'), needs.report.result))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Alert Discord about an interrupted run or a missed check
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
+          REASON: ${{ needs.inspect.outputs.problem || (needs.report.result == 'failure' && 'Health report update failed. Check repository activity before the 60-day limit.') || (github.event.workflow_run.conclusion && format('Scheduled monitor ended with status {0}.', github.event.workflow_run.conclusion)) || 'The scheduled health check could not confirm coverage.' }}
+        run: |
+          node <<'JS'
+          const {HOOK, RUN_ID, REASON} = process.env;
+          const url = 'https://github.com/eddoonn/session-liquidity-lab/actions/runs/' + RUN_ID;
+          const content = '**MONITOR WARNING · USD/JPY**\n' + REASON +
+            '\nCheck the workflow before relying on signals.\n<' + url + '>';
+          async function notify() {
+            const hook = new URL(HOOK);
+            if (hook.protocol !== 'https:' || !['discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com'].includes(hook.host)
+                || !hook.pathname.startsWith('/api/')) throw Error();
+            hook.searchParams.set('wait', 'true');
+            for (let i = 0; i < 2; i++) {
+              const response = await fetch(hook, {
+                method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+                headers: {'content-type': 'application/json'},
+                body: JSON.stringify({content, allowed_mentions: {parse: []}})
+              });
+              const data = await response.json();
+              if (response.ok && data.id) return;
+              if (response.status !== 429 || !(data.retry_after >= 0 && data.retry_after <= 10)) break;
+              await new Promise(resolve => setTimeout(resolve, data.retry_after * 1000 + 100));
+            }
+            throw Error();
+          }
+          notify().catch(() => { console.error('Discord could not confirm the warning.'); process.exitCode = 1; });
+          JS

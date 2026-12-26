@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from signal_cloud import HANDOFF, alert_message, owner, watch, window
+from signal_cloud import HANDOFF, QuoteGuard, alert_message, owner, watch, window
 from signal_delivery import delivery, valid_hook
 from signals import DAY, HOUR, MODES, trigger
 
@@ -18,6 +18,33 @@ def hit(at):
 
 
 class Cloud(unittest.TestCase):
+    def test_feed_loss_warns_once_then_recovers_on_fresh_price(self):
+        start = D + 22 * HOUR
+        send = Mock(return_value="Discord accepted the message")
+        guard = QuoteGuard(FAKE, "early", start, send)
+        for offset in [-8, 0, 4]:
+            guard.check(start + pd.Timedelta(minutes=offset))
+        send.assert_not_called()
+        for offset in [5, 6, 15]:
+            guard.check(start + pd.Timedelta(minutes=offset))
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("unavailable", send.call_args.args[1])
+        guard.last = start + pd.Timedelta(minutes=16)
+        guard.check(guard.last)
+        guard.check(guard.last + pd.Timedelta(seconds=15))
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("restored", send.call_args.args[1])
+        guard.check(guard.last + pd.Timedelta(minutes=6))
+        self.assertEqual(send.call_count, 3)
+
+    def test_no_feed_check_after_clean_exit(self):
+        stop = Mock()
+        stop.wait.return_value = True
+        send = Mock()
+        guard = QuoteGuard(FAKE, "late", AT, send)
+        guard.run(stop)
+        send.assert_not_called()
+
     def test_windows_and_handoff(self):
         self.assertEqual(window("early", D + 22 * HOUR), D)
         self.assertEqual(window("late", D + 26 * HOUR), D)
