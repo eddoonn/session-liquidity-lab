@@ -5,15 +5,30 @@ import json
 import os
 import tempfile
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import pandas as pd
 import requests
+from websockets.exceptions import WebSocketException
 
 from signal_delivery import delivery, pretty, valid_hook
+from signal_exits import Book, follow
+from signal_handoff import configure
 from signal_health import stale_report
-from signals import DAY, HOUR, MIN, MODES, History, monitor, stream, utc
+from signals import (
+    DAY,
+    HOUR,
+    MAX_AGE,
+    MIN,
+    MODES,
+    History,
+    monitor,
+    stream,
+    trigger,
+    utc,
+)
 
 HANDOFF = DAY + 2 * HOUR + 45 * MIN
 FLAT = DAY + 7 * HOUR
@@ -48,7 +63,9 @@ def notify(hook, text):
 def alert_message(rows):
     title, body = pretty(rows)
     labels = " + ".join(x["setup"] for x in rows)
-    return f"**DEMO · {title}** · {labels}\nSession {rows[0]['session']} UTC\n{body}"
+    return (
+        f"**DEMO ENTRY · {title}** · {labels}\nSession {rows[0]['session']} UTC\n{body}"
+    )
 
 
 def check(hook, root):
@@ -136,20 +153,67 @@ class QuoteGuard:
             self.check(utc())
 
 
-def watch(hook, phase, root):
+def watch(hook, phase, root, transfer, token=""):
     day = window(phase, utc())
     if day is None:
         raise SystemExit(
             "Scheduled job arrived outside its window. No alerts generated."
         )
-    stop = WindowStop(day + (HANDOFF if phase == "early" else FLAT))
+    early = phase == "early"
+    handoff = day + HANDOFF
+    end = handoff if early else day + FLAT
+    stop = WindowStop(end)
     guard = QuoteGuard(hook, phase, max(utc(), day + 22 * HOUR))
-    observed = False
     healthy = False
     previous = None
+    if early:
+        transfer.save(None)
+
+    def heartbeat():
+        guard.last = utc()
+
+    def track(book, ws):
+        nonlocal healthy
+
+        def save():
+            if early:
+                transfer.save(book)
+
+        save()
+        heartbeat()
+        try:
+            follow(
+                book,
+                ws,
+                end,
+                History(root),
+                lambda message: notify(hook, message),
+                heartbeat,
+                save,
+            )
+        finally:
+            save()
+        healthy = True
+
+    def entered(rows, ws):
+        nonlocal healthy
+        stamp = pd.Timestamp(rows[0]["quote_time_utc"])
+        healthy = True
+        if owner(day, stamp) != phase:
+            return
+        if not early:
+            # A trigger just before the shift change may already belong to the first worker.
+            prior, _ = pending.result()
+            if prior or transfer.claimed:
+                return
+            if (utc() - stamp).total_seconds() > MAX_AGE:
+                raise SystemExit("Handoff delayed. Suppressed a stale entry.")
+        book = Book(rows)
+        notify(hook, alert_message(rows))
+        track(book, ws)
 
     def emit(kind, x):
-        nonlocal observed, healthy, previous
+        nonlocal healthy, previous
         if kind == "status":
             if x.startswith("Not armed"):
                 if previous != "retry":
@@ -160,53 +224,104 @@ def watch(hook, phase, root):
                 healthy = True
                 stop.set()
             elif x.startswith("Armed"):
-                guard.last = utc()
+                heartbeat()
                 if previous != "armed":
                     print("Streaming and checking first touch.", flush=True)
                 previous = "armed"
                 healthy = True
-        if kind == "alert" and x[0]["session"] == str(day.date()):
-            if x[0]["event"] == "TRIGGER":
-                at = pd.Timestamp(x[0]["quote_time_utc"])
-                if owner(day, at) == phase:
-                    notify(hook, alert_message(x))
-                observed = True
-            elif x[0]["event"] == "MISSED":
-                # The earlier worker may have notified. Never resend an old entry.
-                print("Earlier touch detected. No replayed entry.", flush=True)
-                observed = True
+        if kind == "alert" and x[0]["event"] == "MISSED":
+            # An earlier touch alone is never evidence that Discord got an entry.
+            print("Earlier touch detected. No replayed entry.", flush=True)
             healthy = True
             stop.set()
 
+    def receive(sockets):
+        # Reconcile even if the entry scanner was unable to load its history.
+        # The old worker still owns all quotes before 02:45.
+        if finished.wait(max(0, (handoff - utc()).total_seconds() - 10)):
+            return None, None
+        try:
+            ws = sockets.enter_context(stream())
+        except (OSError, WebSocketException):
+            ws = None
+        if finished.wait(max(0, (handoff - utc()).total_seconds())):
+            return None, None
+        try:
+            prior = transfer.fetch(token)
+        except (Exception, SystemExit):
+            stop.set()
+            raise
+        if prior or transfer.claimed:
+            stop.set()
+        elif ws:
+            ws.close()
+        return prior, ws
+
     print("Worker online", phase, flush=True)
-    thread = threading.Thread(target=guard.run, args=(stop,), daemon=True)
+    # Entry scanning can finish before the exit tracker does.
+    finished = WindowStop(end)
+    thread = threading.Thread(target=guard.run, args=(finished,), daemon=True)
     thread.start()
     try:
-        monitor(root, lambda: MODES[0], emit, stop)
+        with ExitStack() as sockets, ThreadPoolExecutor(max_workers=1) as pool:
+            pending = None if early else pool.submit(receive, sockets)
+            try:
+                monitor(root, lambda: MODES[0], emit, stop, on_entry=entered)
+                if pending:
+                    guard.last = max(utc(), handoff)
+                    prior, ws = pending.result()
+                    if prior:
+                        track(prior, ws)
+                    elif transfer.claimed:
+                        healthy = True
+            finally:
+                finished.set()
     finally:
-        stop.set()
+        finished.set()
         thread.join(timeout=20)
     if guard.failed:
         raise SystemExit("Could not confirm a Discord health notification.")
     if not healthy:
         raise SystemExit("Worker ended without confirmed quote coverage.")
-    if phase == "late" and observed:
-        # This is a conditional reminder, never a claim that a position exists.
-        delay = (day + FLAT - utc()).total_seconds()
-        if delay > 0:
-            time.sleep(delay)
-        if utc() < day + FLAT + MIN:
-            notify(
-                hook,
-                "DEMO · USD/JPY · 07:00 UTC cutoff. If you entered this session, check your demo position and close any remaining exposure manually. No order was placed.",
-            )
     print("Window complete.", flush=True)
+
+
+def probe(transfer, verify):
+    # Synthetic workflow check. Never sent to Discord or loaded by scheduled shifts.
+    day = pd.Timestamp(transfer.day, tz="UTC")
+    at = day + 22 * HOUR
+    if not verify:
+        rows = trigger(
+            {"atr": 0.2, "sell": 151, "buy": 149, "ny_ratio": 1.3, "atr_ratio": 1.3},
+            day,
+            (at, 151, 151.01),
+            MODES[0],
+            at,
+        )
+        book = Book(rows)
+        book.quote((at + MIN, 150.8, 150.81))
+        transfer.save(book)
+        return
+    book = transfer.fetch(os.environ.pop("GH_TOKEN"))
+    if not book or [r["setup"] for r in book.rows] != ["Optimized"]:
+        raise SystemExit("Handoff check failed")
+    (event,) = book.quote((at + 2 * MIN, 150.28, 150.29))
+    if event["reason"] != "TP" or abs(event["r"] - 2) > 1e-6:
+        raise SystemExit("Exit calculation failed")
+    print("Verified encrypted handoff and simulated +2.00R exit. No message sent.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["check", "test-discord", "early", "late"])
+    parser.add_argument(
+        "mode", choices=["check", "verify-transfer", "test-discord", "early", "late"]
+    )
     mode = parser.parse_args().mode
+    if mode in ("check", "verify-transfer"):
+        transfer = configure(pd.Timestamp("2026-12-21", tz="UTC"), probe=True)
+        if mode == "verify-transfer":
+            probe(transfer, True)
+            return
     hook = os.environ.pop("DISCORD_WEBHOOK", "").strip()
     if not valid_hook(hook):
         raise SystemExit("Missing or invalid DISCORD_WEBHOOK secret")
@@ -215,6 +330,7 @@ def main():
             notify(hook, TEST_TEXT)
         elif mode == "check":
             check(hook, Path(tmp))
+            probe(transfer, False)
         else:
             now = utc()
             day = window(mode, now)
@@ -232,7 +348,9 @@ def main():
                     "<https://github.com/eddoonn/session-liquidity-lab/actions/workflows/usdjpy-health.yml>",
                 )
                 print("Report freshness warning.", result, flush=True)
-            watch(hook, mode, Path(tmp))
+            if day is None:
+                raise SystemExit("Outside the scheduled window.")
+            watch(hook, mode, Path(tmp), configure(day), os.environ.pop("GH_TOKEN", ""))
 
 
 if __name__ == "__main__":

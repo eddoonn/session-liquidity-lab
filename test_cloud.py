@@ -1,5 +1,8 @@
+import json
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
 
 import pandas as pd
 
@@ -57,39 +60,112 @@ class Cloud(unittest.TestCase):
     def test_no_duplicate_across_overlap(self):
         for first in [AT - pd.Timedelta(seconds=20), AT]:
 
-            def simulated(root, mode, emit, stop, first=first):
-                emit("alert", hit(first))
+            def simulated(root, mode, emit, stop, on_entry, first=first):
+                on_entry(hit(first), Mock())
 
+            transfer = Mock(claimed=False)
+            transfer.fetch.return_value = None
             with (
                 patch("signal_cloud.monitor", side_effect=simulated),
                 patch("signal_cloud.notify") as send,
-                patch("signal_cloud.utc", return_value=AT - pd.Timedelta(seconds=30)),
-                patch("signal_cloud.time.sleep"),
+                patch(
+                    "signal_cloud.utc", return_value=AT - pd.Timedelta(milliseconds=2)
+                ),
+                patch("signal_cloud.stream", return_value=MagicMock()),
+                patch("signal_cloud.follow"),
+                tempfile.TemporaryDirectory() as tmp,
             ):
-                watch(FAKE, "early", None)
-                watch(FAKE, "late", None)
-                entries = [
-                    x
-                    for x in send.call_args_list
-                    if "BUY" in x.args[1] or "SELL" in x.args[1]
-                ]
-                self.assertEqual(len(entries), 1)
-                self.assertIn("Original", entries[0].args[1])
-                self.assertIn("Optimized", entries[0].args[1])
+                watch(FAKE, "early", Path(tmp), transfer)
+                watch(FAKE, "late", Path(tmp), transfer)
+                self.assertEqual(send.call_count, 1)
+                self.assertIn("DEMO ENTRY", send.call_args.args[1])
+                self.assertIn("Original", send.call_args.args[1])
+                self.assertIn("Optimized", send.call_args.args[1])
 
-    def test_missed_touch_is_not_sent_as_entry(self):
-        def simulated(root, mode, emit, stop):
+    def test_missed_touch_never_creates_a_position_or_cutoff_alert(self):
+        def simulated(root, mode, emit, stop, on_entry):
             emit("alert", [{"session": str(D.date()), "event": "MISSED"}])
+
+        transfer = Mock()
+        transfer.fetch.return_value = None
+        with (
+            patch("signal_cloud.monitor", side_effect=simulated),
+            patch("signal_cloud.stream", return_value=MagicMock()),
+            patch("signal_cloud.notify") as send,
+            patch("signal_cloud.utc", return_value=AT),
+        ):
+            watch(FAKE, "late", None, transfer)
+            send.assert_not_called()
+
+    def test_live_entry_then_two_exits_on_the_same_socket(self):
+        at = AT - pd.Timedelta(minutes=10)
+        ws = MagicMock()
+        ws.recv.side_effect = [
+            json.dumps(
+                {
+                    "symbol": "USD_JPY",
+                    "status": "OPEN",
+                    "bid": ask - 0.01,
+                    "ask": ask,
+                    "timestamp": (at + pd.Timedelta(seconds=i)).isoformat(),
+                }
+            )
+            for i, ask in [(1, 150.8), (2, 151.5)]
+        ]
+
+        def simulated(root, mode, emit, stop, on_entry):
+            on_entry(hit(at), ws)
 
         with (
             patch("signal_cloud.monitor", side_effect=simulated),
             patch("signal_cloud.notify") as send,
-            patch("signal_cloud.utc", return_value=AT),
-            patch("signal_cloud.time.sleep"),
+            patch("signal_cloud.utc", return_value=at),
+            patch("signal_exits.utc", return_value=at),
+            tempfile.TemporaryDirectory() as tmp,
         ):
-            watch(FAKE, "late", None)
-            self.assertEqual(send.call_count, 1)
-            self.assertIn("cutoff", send.call_args.args[1])
+            transfer = Mock()
+            watch(FAKE, "early", Path(tmp), transfer)
+            calls = [c.args[1] for c in send.call_args_list]
+            self.assertEqual(len(calls), 3)
+            self.assertIn("ENTRY", calls[0])
+            self.assertIn("Original · SELL · TP", calls[1])
+            self.assertIn("Optimized · SELL · SL", calls[2])
+            self.assertFalse(transfer.save.call_args.args[0].rows)
+
+    def test_resume_only_remaining_setup_after_optimized_entry_window(self):
+        from signal_exits import Book
+
+        book = Book(hit(AT - pd.Timedelta(hours=1)))
+        now = AT + pd.Timedelta(hours=1)
+        book.quote((now - pd.Timedelta(seconds=3), 150.79, 150.8))
+        transfer = Mock()
+        transfer.fetch.return_value = book
+
+        def simulated(root, mode, emit, stop, on_entry):
+            emit("status", "No eligible setup left for this session")
+
+        ws = MagicMock()
+        ws.recv.return_value = json.dumps(
+            {
+                "symbol": "USD_JPY",
+                "status": "OPEN",
+                "bid": 150,
+                "ask": 150.01,
+                "timestamp": now.isoformat(),
+            }
+        )
+        with (
+            patch("signal_cloud.monitor", side_effect=simulated),
+            patch("signal_cloud.stream") as stream,
+            patch("signal_cloud.notify") as send,
+            patch("signal_cloud.utc", return_value=now),
+            patch("signal_exits.utc", return_value=now),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            stream.return_value.__enter__.return_value = ws
+            watch(FAKE, "late", Path(tmp), transfer)
+            send.assert_called_once()
+            self.assertIn("Optimized · SELL · TP · +2.00R", send.call_args.args[1])
 
     def test_delivery_requires_confirmation(self):
         self.assertTrue(valid_hook(FAKE))

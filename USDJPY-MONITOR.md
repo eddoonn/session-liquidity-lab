@@ -4,9 +4,23 @@
 
 GitHub streams public USD/JPY quotes and sends alerts to the Discord channel configured in the repository secret `DISCORD_WEBHOOK`. Demo trades are manual. The separate order-placement workflow should stay disabled.
 
+## Reading an exit
+
+After Discord confirms a **DEMO ENTRY**, the monitor follows each qualifying setup independently. A shared entry can produce two different exit messages. A missed touch, the Windows sample and connectivity tests create no live tracking record.
+
+- **TP** uses the target shown in the entry alert. **SL** uses the first observed executable price at or through the stop, so the loss can exceed 1R.
+- **SESSION CLOSE** uses the last fresh quote before 07:00 UTC for each setup still open. The Optimized setup's 03:00 limit applies only to entries.
+- **1R** is the distance from the indicated entry to the stop shown in Discord. For a buy, divide exit bid minus entry ask by that distance. For a sell, divide entry bid minus exit ask by that distance. Prices include the quoted spread. No extra broker fees, financing or manual execution delay are applied.
+
+These are simulated results from the [GMO quote feed](https://api.coin.z.com/fxdocs/en/). The monitor cannot see or close a broker position. Check your own fills and manage your demo position separately.
+
+During interruptions the tracker checks one-minute bid or ask history and labels reconstructed outcomes as estimates. If a candle leaves the first hit ambiguous or there is no reliable close, the result is unconfirmed. If a worker fails, inspect open positions manually.
+
+The first worker passes any remaining positions to the second through an encrypted GitHub Actions artifact with one-day retention. Both workers use the repository secret `SIGNAL_STATE_KEY`. Keep the key unchanged during the session. The health report contains no trade details. The Windows app remains a separate entry monitor.
+
 ## When to expect a warning
 
-The early worker starts at 21:37 UTC Monday–Thursday. The late worker starts at 01:43 UTC Tuesday–Friday and takes over at 02:45 UTC. Either may finish early after a trigger or when no eligible setup remains.
+The early worker starts at 21:37 UTC Monday–Thursday. The late worker starts at 01:43 UTC Tuesday–Friday and takes over at 02:45 UTC. A worker may finish early when no trades or eligible setups remain.
 
 | Event | Discord behavior |
 | --- | --- |
@@ -28,5 +42,5 @@ The Monday signal worker checks the snapshot separately. A missing, unreadable o
 ## Controls
 
 - Run **audit** under **USDJPY monitor health** to read workflow status and run counts without posting to Discord.
-- Run **check** under **USDJPY demo signals** to check the market feed and Discord destination without posting. **test-discord** sends a real test message.
+- Run **check** under **USDJPY demo signals** to check the market feed, Discord destination, encrypted transfer and a synthetic exit without posting. **test-discord** sends a real test message.
 - To pause alerts intentionally, disable **USDJPY monitor health** first, then **USDJPY demo signals** and cancel ongoing runs. To resume enable both and run **audit**. The Windows popup app is independent.

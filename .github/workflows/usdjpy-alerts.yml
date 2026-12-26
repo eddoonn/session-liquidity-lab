@@ -15,6 +15,7 @@ on:
         options: [check, test-discord]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: usd-jpy-alerts-${{ github.event.schedule || inputs.mode }}
   cancel-in-progress: false
@@ -34,12 +35,15 @@ jobs:
           cache: pip
           cache-dependency-path: signal-requirements.txt
       - name: Install monitor dependencies
-        run: python -m pip install --disable-pip-version-check -r signal-requirements.txt
+        run: python -m pip install --disable-pip-version-check -r signal-requirements.txt cryptography==51.0.1
       - name: Offline checks
-        run: python -m unittest test_signals test_cloud test_health
+        run: python -m unittest test_signals test_cloud test_health test_exits
       - name: Watch quotes or verify connectivity
+        id: watcher
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          SIGNAL_STATE_KEY: ${{ secrets.SIGNAL_STATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
           WHEN: ${{ github.event.schedule }}
           MODE: ${{ inputs.mode }}
         run: |
@@ -53,3 +57,18 @@ jobs:
             *) exit 1 ;;
           esac
           python -u signal_cloud.py "$mode"
+      - name: Transfer encrypted position record
+        if: always() && steps.watcher.outputs.artifact != '' && (github.event.schedule == '37 21 * * 1-4' || inputs.mode == 'check')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.watcher.outputs.artifact }}
+          path: ${{ runner.temp }}/positions.bin
+          archive: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify synthetic transfer and simulated exit without posting
+        if: inputs.mode == 'check'
+        env:
+          SIGNAL_STATE_KEY: ${{ secrets.SIGNAL_STATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python -u signal_cloud.py verify-transfer

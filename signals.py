@@ -346,7 +346,7 @@ def stream():
     return ws
 
 
-def monitor(root, mode, emit, stop):
+def monitor(root, mode, emit, stop, *, on_entry=None):
     log = Journal(root)
     history = History(root)
     status = lambda msg: emit("status", msg)
@@ -354,6 +354,7 @@ def monitor(root, mode, emit, stop):
     past = None
     p = None
     checked_deadline = None
+    following = False
     while not stop.is_set():
         try:
             now = utc()
@@ -481,11 +482,20 @@ def monitor(root, mode, emit, stop):
                     rows = trigger(p, day, q, current_mode, utc())
                     if rows:
                         if log.save(day, rows):
+                            if on_entry is not None:
+                                # Keep the same socket, including ticks queued during delivery.
+                                following = True
+                                on_entry(rows, ws)
+                                return
                             emit("alert", rows)
                         break
         except InterruptedError:
+            if following:
+                raise
             return
         except Exception as exc:  # noqa: BLE001 - keep the desktop monitor alive across feed failures
+            if following:
+                raise
             error = (
                 str(exc)
                 if isinstance(exc, (ValueError, RuntimeError))
