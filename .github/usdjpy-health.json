@@ -1,0 +1,10 @@
+{
+  "as_of_utc": "2026-12-26T12:40:02+00:00",
+  "from_utc": "2026-11-28T12:40:02+00:00",
+  "manual": {
+    "in_progress": 1,
+    "success": 2
+  },
+  "scheduled": {},
+  "workflow": "usdjpy-alerts.yml"
+}
