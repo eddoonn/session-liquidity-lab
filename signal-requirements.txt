@@ -1,0 +1,4 @@
+numpy==2.4.6
+pandas==3.0.5
+requests==2.34.2
+websockets==17.0.1
