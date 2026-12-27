@@ -5,6 +5,7 @@ import json
 import os
 import time
 import zipfile
+from dataclasses import asdict
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +14,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from signal_exits import Book
 from signal_health import REPO
+from signal_retest import Retest
 
 BASE = f"https://api.github.com/repos/{REPO}/actions/artifacts"
 
@@ -34,9 +36,11 @@ class Transfer:
 
     def save(self, book):
         state = {"name": self.name, "day": self.day, "claimed": book is not None}
-        if book and book.rows:
+        if book and book.active:
             stamp, bid, ask = book.last
             state.update(rows=book.rows, last=[stamp.isoformat(), bid, ask])
+            if book.pending:
+                state["pending"] = asdict(book.pending)
         tmp = self.path.with_suffix(".new")
         tmp.write_bytes(self.box.encrypt(json.dumps(state).encode()))
         tmp.replace(self.path)
@@ -46,9 +50,13 @@ class Transfer:
         if data["name"] != self.name or data["day"] != self.day:
             raise ValueError("Wrong session or environment")
         self.claimed = data["claimed"]
-        if not data.get("rows"):
+        pending = Retest(**data["pending"]) if data.get("pending") else None
+        if not data.get("rows") and not pending:
             return None
-        book = Book(data["rows"])
+        book = Book(data["rows"] or pending.seeds)
+        if not data["rows"]:
+            book.rows = []
+        book.pending = pending
         stamp, bid, ask = data["last"]
         book.last = (pd.Timestamp(stamp), bid, ask)
         if (

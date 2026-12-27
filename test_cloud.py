@@ -110,7 +110,7 @@ class Cloud(unittest.TestCase):
                     "timestamp": (at + pd.Timedelta(seconds=i)).isoformat(),
                 }
             )
-            for i, ask in [(1, 150.8), (2, 151.5)]
+            for i, ask in [(1, 150.8), (2, 151.5), (600, 151.0)]
         ]
 
         def simulated(root, mode, emit, stop, on_entry):
@@ -120,7 +120,10 @@ class Cloud(unittest.TestCase):
             patch("signal_cloud.monitor", side_effect=simulated),
             patch("signal_cloud.notify") as send,
             patch("signal_cloud.utc", return_value=at),
-            patch("signal_exits.utc", return_value=at),
+            patch(
+                "signal_exits.utc",
+                side_effect=lambda: AT if ws.recv.call_count >= 3 else at,
+            ),
             tempfile.TemporaryDirectory() as tmp,
         ):
             transfer = Mock()
@@ -131,6 +134,7 @@ class Cloud(unittest.TestCase):
             self.assertIn("Original · SELL · TP", calls[1])
             self.assertIn("Optimized · SELL · SL", calls[2])
             self.assertFalse(transfer.save.call_args.args[0].rows)
+            self.assertIsNotNone(transfer.save.call_args.args[0].pending)
 
     def test_resume_only_remaining_setup_after_optimized_entry_window(self):
         from signal_exits import Book

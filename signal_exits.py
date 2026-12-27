@@ -7,6 +7,7 @@ import pandas as pd
 import requests
 from websockets.exceptions import WebSocketException
 
+from signal_retest import Retest, retest_message
 from signals import DAY, MAX_AGE, MIN, check, stream, utc, valid_quote
 
 GAP = pd.Timedelta(seconds=20)
@@ -27,16 +28,17 @@ def result(row, reason, at, price=None, note=""):
 
 
 def close_message(x):
+    label = f"**{x['variant']}**\n" if x.get("variant") else ""
     title = f"USD/JPY · {x['setup']} · {x['side']}"
     stamp = x["exit_at"].strftime("%d %b %H:%M:%S UTC")
     if x["r"] is None:
         return (
-            f"**DEMO · {title} · Exit unconfirmed**\n"
+            f"{label}**DEMO · {title} · Exit unconfirmed**\n"
             f"{stamp} · {x['note']}\nReturn unknown. Check any demo position manually."
         )
     note = f"\n{x['note']}" if x["note"] else ""
     return (
-        f"**DEMO · {title} · {x['reason']} · {x['r']:+.2f}R**\n"
+        f"{label}**DEMO · {title} · {x['reason']} · {x['r']:+.2f}R**\n"
         f"Entry {x['reference']:.3f} → Exit {x['price']:.3f} · {stamp}\n"
         f"SL {x['stop']:.3f} · TP {x['target']:.3f} · Session {x['session']} UTC{note}\n"
         "Simulated result including spread. Check your demo position manually."
@@ -46,7 +48,8 @@ def close_message(x):
 class Book:
     """Only unclosed setups remain in rows. Use the same levels shown in Discord."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, experiment=False):
+        self.pending = Retest(rows) if experiment else None
         self.rows = [
             dict(r, stop=round(r["stop"], 3), target=round(r["target"], 3))
             for r in rows
@@ -61,6 +64,18 @@ class Book:
         self.side = "BID" if self.buy else "ASK"
         if any(r["reference"] == r["stop"] for r in self.rows):
             raise ValueError("Zero risk after rounding")
+
+    @property
+    def active(self):
+        return bool(self.rows or self.pending)
+
+    def retest(self, quote, now):
+        if self.pending is None:
+            return []
+        rows = self.pending.advance(self.last, quote, now)
+        if not self.pending.seeds:
+            self.pending = None
+        return rows
 
     def _hit(self, row, at, low, high, note="", partial=False, opening=None):
         sl, tp = row["stop"], row["target"]
@@ -85,9 +100,14 @@ class Book:
         )
         return result(row, "SL", at, price, note)
 
-    def hits(self, at, low, high, **kwargs):
+    def hits(self, at, low, high, *, historical=False, **kwargs):
         events = []
         for row in self.rows.copy():
+            if historical:
+                entry = pd.Timestamp(row["quote_time_utc"])
+                if at < entry.floor("min"):
+                    continue
+                kwargs["partial"] = at < entry
             event = self._hit(row, at, low, high, **kwargs)
             if event:
                 self.rows.remove(row)
@@ -116,14 +136,13 @@ class Book:
             raise ValueError("Incomplete exit history")
         events = []
         for stamp, bar in data.iterrows():
-            partial = stamp == self.entry.floor("min") and self.entry > stamp
             events.extend(
                 self.hits(
                     stamp,
                     bar.low,
                     bar.high,
                     opening=bar.open,
-                    partial=partial,
+                    historical=True,
                     note="Estimated from 1m history after a quote gap. Time marks the bar open.",
                 )
             )
@@ -132,6 +151,7 @@ class Book:
         return events
 
     def close(self, price=None, note=""):
+        self.pending = None
         if price is None and self.flat - self.last[0] <= MAX_AGE * pd.Timedelta(
             seconds=1
         ):
@@ -145,9 +165,11 @@ class Book:
 
 def follow(book, ws, end, history, send, heartbeat, save):
     """Continue on the entry socket, then reconnect and reconcile before new ticks."""
+    experiment_failed = False
 
-    def publish(events):
-        if events:
+    def publish(events, *, changed=False):
+        nonlocal experiment_failed
+        if events or changed:
             # Never resend a closed leg during the overlapping worker's shift.
             failed = False
             try:
@@ -158,11 +180,28 @@ def follow(book, ws, end, history, send, heartbeat, save):
                 try:
                     send(close_message(event))
                 except SystemExit:
-                    failed = True
+                    if event.get("variant"):
+                        experiment_failed = True
+                    else:
+                        failed = True
             if failed:
                 raise SystemExit(
                     "Could not confirm all exit notifications or their checkpoint."
                 )
+
+    def on_tick(q, now):
+        nonlocal experiment_failed
+        rows = book.retest(q, now)
+        if rows:
+            # Only track simulated entries actually acknowledged by Discord.
+            extra = Book(rows)
+            try:
+                send(retest_message(rows))
+            except SystemExit:
+                experiment_failed = True
+            else:
+                book.rows.extend(extra.rows)
+        publish(book.quote(q), changed=bool(rows))
 
     def recover(until):
         bars = history.bars(book.day + DAY, book.side, fresh=True)
@@ -170,7 +209,7 @@ def follow(book, ws, end, history, send, heartbeat, save):
         return bars
 
     def listen(sock, reconnect=False):
-        while book.rows and utc() < end:
+        while book.active and utc() < end:
             try:
                 raw = json.loads(sock.recv(timeout=1))
             except TimeoutError:
@@ -198,11 +237,14 @@ def follow(book, ws, end, history, send, heartbeat, save):
             if q[0] <= book.last[0]:
                 continue
             if reconnect or q[0] - book.last[0] > GAP:
+                book.pending = None
+                if not book.rows:
+                    return
                 # Include the developing minute to catch a touch during a short disconnect.
                 recover(q[0] + MIN)
                 reconnect = False
             heartbeat()
-            publish(book.quote(q))
+            on_tick(q, now)
 
     errors = (
         OSError,
@@ -216,36 +258,46 @@ def follow(book, ws, end, history, send, heartbeat, save):
     if book.last[0] == book.entry:
         price = book.last[book.index]
         publish(book.hits(book.entry, price, price, opening=price))
-    while book.rows and utc() < end:
+    while book.active and utc() < end:
         try:
             if ws is not None:
                 initial, ws = ws, None
                 listen(initial)
             else:
+                book.pending = None
+                if not book.rows:
+                    break
                 with stream() as sock:
                     listen(sock, reconnect=True)
             break
         except errors:
+            book.pending = None
             print("Exit feed interrupted. Reconnecting.", flush=True)
             time.sleep(max(0, min(2, (end - utc()).total_seconds())))
-    if not book.rows or end < book.flat:
-        return
-    if book.flat - book.last[0] <= pd.Timedelta(seconds=MAX_AGE):
-        publish(book.close())
-        return
-    # If the feed was interrupted near cutoff, use only the completed 06:59 bar.
-    for attempt in range(4):
-        try:
-            data = recover(book.flat)
-            if book.rows:
-                publish(
-                    book.close(
-                        float(data.loc[book.flat - MIN, "close"]),
-                        "Estimated from the 06:59 UTC 1m close.",
-                    )
-                )
+
+    def finish():
+        if book.flat - book.last[0] <= pd.Timedelta(seconds=MAX_AGE):
+            publish(book.close())
             return
-        except errors:
-            if attempt < 3:
-                time.sleep(3)
-    publish(book.close())
+        # If the feed was interrupted near cutoff, use only the completed 06:59 bar.
+        for attempt in range(4):
+            try:
+                data = recover(book.flat)
+                if book.rows:
+                    publish(
+                        book.close(
+                            float(data.loc[book.flat - MIN, "close"]),
+                            "Estimated from the 06:59 UTC 1m close.",
+                        )
+                    )
+                return
+            except errors:
+                if attempt < 3:
+                    time.sleep(3)
+        publish(book.close())
+
+    if book.rows and end >= book.flat:
+        finish()
+    # Keep following primary entries even if Discord missed an experimental alert.
+    if experiment_failed:
+        raise SystemExit("Could not confirm all experimental Discord messages.")

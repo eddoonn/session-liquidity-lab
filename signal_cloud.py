@@ -17,6 +17,7 @@ from signal_delivery import delivery, pretty, valid_hook
 from signal_exits import Book, follow
 from signal_handoff import configure
 from signal_health import stale_report
+from signal_retest import LABEL, retest_message
 from signals import (
     DAY,
     HOUR,
@@ -208,7 +209,7 @@ def watch(hook, phase, root, transfer, token=""):
                 return
             if (utc() - stamp).total_seconds() > MAX_AGE:
                 raise SystemExit("Handoff delayed. Suppressed a stale entry.")
-        book = Book(rows)
+        book = Book(rows, experiment=True)
         notify(hook, alert_message(rows))
         track(book, ws)
 
@@ -298,14 +299,25 @@ def probe(transfer, verify):
             MODES[0],
             at,
         )
-        book = Book(rows)
-        book.quote((at + MIN, 150.8, 150.81))
+        book = Book(rows, experiment=True)
+        book.quote((at + 5 * MIN - pd.Timedelta(seconds=1), 150.8, 150.81))
         transfer.save(book)
         return
     book = transfer.fetch(os.environ.pop("GH_TOKEN"))
     if not book or [r["setup"] for r in book.rows] != ["Optimized"]:
         raise SystemExit("Handoff check failed")
-    (event,) = book.quote((at + 2 * MIN, 150.28, 150.29))
+    q = (at + 5 * MIN, 151.001, 151.011)
+    rows = book.retest(q, q[0])
+    if len(rows) != 2 or LABEL not in retest_message(rows) or book.pending:
+        raise SystemExit("Experimental retest handoff failed")
+    book.rows.extend(Book(rows).rows)
+    book.quote(q)
+    event, original, optimized = book.quote((at + 6 * MIN, 150.28, 150.29))
+    if not all(
+        r.get("variant") == LABEL and r["reason"] == "TP" for r in (original, optimized)
+    ):
+        raise SystemExit("Experimental retest exit check failed")
+    print("Verified experimental retest and both simulated exits. No message sent.")
     if event["reason"] != "TP" or abs(event["r"] - 2) > 1e-6:
         raise SystemExit("Exit calculation failed")
     print("Verified encrypted handoff and simulated +2.00R exit. No message sent.")

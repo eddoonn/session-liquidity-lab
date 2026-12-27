@@ -37,7 +37,7 @@ jobs:
       - name: Install monitor dependencies
         run: python -m pip install --disable-pip-version-check -r signal-requirements.txt cryptography==51.0.1
       - name: Offline checks
-        run: python -m unittest test_signals test_cloud test_health test_exits
+        run: python -m unittest test_signals test_cloud test_health test_exits test_retest
       - name: Watch quotes or verify connectivity
         id: watcher
         env:

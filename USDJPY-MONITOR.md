@@ -4,6 +4,16 @@
 
 GitHub streams public USD/JPY quotes and sends alerts to the Discord channel configured in the repository secret `DISCORD_WEBHOOK`. Demo trades are manual. The separate order-placement workflow should stay disabled.
 
+## 🟡 EXPERIMENTAL · 5M CONFIRMATION + RETEST
+
+The Original (wide New York range) and Optimized (high volatility) signals still arrive on the first touch. The GitHub workers also watch for one experimental entry per qualifying setup. Its Discord entry and every result start with the yellow experimental label. This tracks a separate demo scenario even if the immediate trade has already closed.
+
+1. After the first touch, wait for a completed five-minute candle on the UTC clock. Its last bid must close above the buy trigger or its last ask below the sell trigger. The candle containing the touch can qualify.
+2. A subsequent fresh quote must trade strictly through the initial entry price. The ask must be lower for a buy or the bid higher for a sell. A touch at the same price is insufficient. Only a qualifying retest sends a second entry alert.
+3. The window includes the 15 one-minute bars after the touch minute. Optimized entries must arrive before 03:00 UTC and Original entries before 07:00 UTC. A disconnect or a quote gap over 20 seconds cancels a pending retest. A stale crossing is never sent later.
+
+The simulated limit fill uses the first-touch price, with price improvement if the new minute opens through it. Stop and target distances remain the same. Both setups can share one experimental entry, with separate results in R. The encrypted handoff includes any pending retest and open trades. The monitor does not submit a limit order. Manual fills can differ from the simulation.
+
 ## Reading an exit
 
 After Discord confirms a **DEMO ENTRY**, the monitor follows each qualifying setup independently. A shared entry can produce two different exit messages. A missed touch, the Windows sample and connectivity tests create no live tracking record.
@@ -42,5 +52,5 @@ The Monday signal worker checks the snapshot separately. A missing, unreadable o
 ## Controls
 
 - Run **audit** under **USDJPY monitor health** to read workflow status and run counts without posting to Discord.
-- Run **check** under **USDJPY demo signals** to check the market feed, Discord destination, encrypted transfer and a synthetic exit without posting. **test-discord** sends a real test message.
+- Run **check** under **USDJPY demo signals** to check the market feed, Discord destination, encrypted transfer, experimental retest and simulated exits without posting. **test-discord** sends a real test message.
 - To pause alerts intentionally, disable **USDJPY monitor health** first, then **USDJPY demo signals** and cancel ongoing runs. To resume enable both and run **audit**. The Windows popup app is independent.
