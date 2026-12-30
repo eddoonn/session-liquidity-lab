@@ -25,38 +25,31 @@ def run(at=EARLY, phase="early", status="in_progress", result=None, event="sched
 
 class Health(unittest.TestCase):
     def test_overnight_and_weekend(self):
-        self.assertEqual(health.expected("early", EARLY + timedelta(hours=3)), EARLY)
-        self.assertEqual(health.expected("late", LATE + timedelta(hours=1)), LATE)
+        self.assertEqual(health.expected("early", EARLY + timedelta(hours=3)), D)
+        self.assertEqual(health.expected("late", LATE + timedelta(hours=1)), D)
+        self.assertEqual(health.expected("early", LATE + timedelta(hours=9)), D)
         self.assertIsNone(health.expected("early", EARLY + timedelta(days=2, hours=-1)))
         self.assertIsNone(health.expected("early", EARLY + timedelta(days=4)))
         self.assertIsNone(health.expected("late", LATE + timedelta(days=4)))
 
-    def test_manual_previous_or_other_shift_does_not_count(self):
-        cases = [
-            [],
-            [run(event="workflow_dispatch")],
-            [run(phase="late")],
-            [run(EARLY - timedelta(days=1))],
-            [dict(run(), head_branch="feature")],
-        ]
-        for rows in cases:
-            with self.subTest(rows=rows):
-                self.assertIn("missing", health.problem("early", EARLY, rows))
-
     def test_active_and_healthy_completion(self):
         for phase, at in [("early", EARLY), ("late", LATE)]:
-            with patch("signal_health.started", return_value=True):
-                self.assertIsNone(health.problem(phase, at, [run(at, phase)]))
-            # Normal no-trade exits and terminal errors handled by workflow_run.
-            for result in ("success", "failure", "cancelled", "timed_out"):
-                self.assertIsNone(
-                    health.problem(phase, at, [run(at, phase, "completed", result)])
-                )
+            item = {"workflow_run": {"id": 42}, "created_at": at.isoformat()}
+            with (
+                patch("signal_health.receipt", return_value=item),
+                patch("signal_health.started", return_value=True) as started,
+            ):
+                self.assertIsNone(health.problem(phase, D))
+                started.assert_called_once_with(42, phase)
 
     def test_queued_or_hung_before_feed_step(self):
-        self.assertIn("queued", health.problem("early", EARLY, [run(status="queued")]))
-        with patch("signal_health.started", return_value=False):
-            self.assertIn("startup", health.problem("early", EARLY, [run()]))
+        with patch("signal_health.receipt", return_value=None):
+            self.assertIn("missing", health.problem("early", D))
+        with (
+            patch("signal_health.receipt", return_value={"workflow_run": {"id": 42}}),
+            patch("signal_health.started", return_value=False),
+        ):
+            self.assertIn("startup", health.problem("early", D))
 
     def test_step_identification(self):
         with patch("signal_health.api") as get:
@@ -68,16 +61,18 @@ class Health(unittest.TestCase):
                 get.return_value = {
                     "jobs": [
                         {
+                            "name": "USDJPY early",
                             "steps": [
                                 {
                                     "name": "Watch quotes or verify connectivity",
                                     "status": status,
                                 }
-                            ]
+                            ],
                         }
                     ]
                 }
-                self.assertEqual(health.started(42), expected)
+                self.assertEqual(health.started(42, "early"), expected)
+                self.assertFalse(health.started(42, "late"))
 
     def test_summary_only_aggregates_public_results(self):
         events = [

@@ -16,7 +16,7 @@ from websockets.exceptions import WebSocketException
 from signal_delivery import delivery, pretty, valid_hook
 from signal_exits import Book, follow
 from signal_handoff import configure
-from signal_health import stale_report
+from signal_health import shift_window, stale_report
 from signal_retest import LABEL, retest_message
 from signals import (
     DAY,
@@ -42,9 +42,7 @@ def window(phase, now):
         d -= DAY
     if d.weekday() > 3:
         return None
-    start, end = (
-        (d + 21 * HOUR, d + HANDOFF) if phase == "early" else (d + DAY + HOUR, d + FLAT)
-    )
+    start, _, end = shift_window(phase, d)
     if start <= now < end:
         return d
     return None

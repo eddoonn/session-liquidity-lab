@@ -30,12 +30,16 @@ The first worker passes any remaining positions to the second through an encrypt
 
 ## When to expect a warning
 
-The early worker starts at 21:37 UTC Monday–Thursday. The late worker starts at 01:43 UTC Tuesday–Friday and takes over at 02:45 UTC. A worker may finish early when no trades or eligible setups remain.
+The early worker can start from 21:10 UTC Monday–Thursday for the 22:00 opening. The late worker can start from 01:27 UTC Tuesday–Friday and takes over at 02:45 UTC. Both can finish early when no trades or eligible setups remain.
+
+GitHub has delivered scheduled runs more than six hours late. To allow for delays, a small clock job is scheduled every 30 minutes at :17 and :47, from 13:17 through 02:47 UTC. Each arrival uses the actual UTC time. Outside a shift or after a worker has started, the job skips the monitor. Only the current session can start. A successful clock run alone does not establish coverage.
+
+Each worker holds a separate GitHub concurrency lock and checks again before posting a two-day startup record containing only its shift, session date and time. The watchdog checks this record and the quote step. The encrypted position handoff remains separate. An interrupted worker that already claimed its shift does not automatically restart, to avoid duplicate alerts. Review that run and any open demo positions manually.
 
 | Event | Discord behavior |
 | --- | --- |
 | Scheduled signal run fails, times out or is cancelled | A separate workflow sends a warning with a link to the run when GitHub reports its completion. |
-| Signal schedule disabled, run missing, still queued or stuck in setup | A startup check at 21:54 or 02:14 UTC warns if it cannot confirm the expected shift. A late start can still recover. |
+| Signal schedule disabled, shift missing, delayed or stuck in setup | The 21:54 and 02:14 UTC checks warn if a worker is missing or started after its coverage deadline. A delayed check can also report a gap after the session. |
 | No usable quotes for five minutes while monitoring | The worker warns once per interruption and checks for recovery every 15 seconds. Holidays and market closures can also cause this warning. |
 | Market data returns | The worker reports recovery when it sees fresh quotes again while monitoring. A missed entry is never sent as a fresh one. |
 | Scheduled health check or report fails | The health workflow attempts to send its own warning. |
@@ -51,6 +55,7 @@ The Monday signal worker checks the snapshot separately. A missing, unreadable o
 
 ## Controls
 
-- Run **audit** under **USDJPY monitor health** to read workflow status and run counts without posting to Discord.
+- Run **audit** under **USDJPY monitor health** to read workflow status and run counts without posting to Discord. Counts include idle clock runs.
+- Run **recover** under **USDJPY demo signals** to start any due, unclaimed worker immediately. The same time checks, first-touch suppression and encrypted handoff apply. This can send real demo alerts for new signals. It cannot recover past entries or bypass a missing position record.
 - Run **check** under **USDJPY demo signals** to check the market feed, Discord destination, encrypted transfer, experimental retest and simulated exits without posting. **test-discord** sends a real test message.
 - To pause alerts intentionally, disable **USDJPY monitor health** first, then **USDJPY demo signals** and cancel ongoing runs. To resume enable both and run **audit**. The Windows popup app is independent.

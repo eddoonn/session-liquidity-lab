@@ -27,7 +27,7 @@ def api(path, payload=None):
     cmd = [executable("gh"), "api", f"repos/{REPO}/{path}"]
     if payload is not None:
         cmd.extend(["-X", "PUT", "--input", "-"])
-    # No shell. Endpoints are fixed except for UTC timestamps and numeric IDs.
+    # No shell. Only fixed paths, internal shift names, UTC dates and numeric IDs.
     response = subprocess.run(
         cmd,
         check=False,
@@ -55,50 +55,70 @@ def runs(since):
     raise RuntimeError("Incomplete run history")
 
 
-def expected(phase, now):
-    # GitHub may start a scheduled check after midnight. Use the original shift.
-    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+def shift_window(phase, day):
+    """Earliest warm-up, expected coverage, and end for one session (UTC)."""
+    tomorrow = day + timedelta(days=1)
+    handoff = tomorrow.replace(hour=2, minute=45)
     if phase == "early":
-        if now.hour < 7:
-            day -= timedelta(days=1)
-        start = day.replace(hour=21, minute=37)
-    elif phase == "late":
-        start = day.replace(hour=1, minute=43)
+        return day.replace(hour=21, minute=10), day.replace(hour=22), handoff
+    if phase == "late":
+        return tomorrow.replace(hour=1, minute=27), handoff, tomorrow.replace(hour=7)
+    raise ValueError("Unknown shift")
+
+
+def expected(phase, now):
+    # A watchdog can be delayed well beyond the end of the trading session.
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if phase == "late" or now.hour < 12:
         day -= timedelta(days=1)
-    else:
-        raise ValueError("Unknown shift")
-    if day.weekday() < 4 and now >= start:
-        return start
+    if day.weekday() < 4 and now >= shift_window(phase, day)[0]:
+        return day
     return None
 
 
-def started(run_id):
+def receipt_name(phase, day):
+    return f"usdjpy-start-{phase}-{day.date()}"
+
+
+def receipt(phase, day):
+    name = receipt_name(phase, day)
+    for item in api(f"actions/artifacts?name={name}&per_page=100")["artifacts"]:
+        run = item.get("workflow_run") or {}
+        if (
+            item["name"] == name
+            and not item["expired"]
+            and run.get("head_branch") == "main"
+            and run.get("repository_id")
+            and run.get("head_repository_id") == run["repository_id"]
+        ):
+            return item
+    return None
+
+
+def started(run_id, phase):
     return any(
         step["name"] == "Watch quotes or verify connectivity"
         and step["status"] in {"in_progress", "completed"}
+        and step.get("conclusion") != "skipped"
         for job in api(f"actions/runs/{int(run_id)}/jobs")["jobs"]
+        if job["name"] == f"USDJPY {phase}"
         for step in job.get("steps", [])
     )
 
 
-def problem(phase, start, rows):
-    for row in rows:
-        if (
-            row["event"] != "schedule"
-            or row["head_branch"] != "main"
-            or row["display_title"] != f"USDJPY {phase}"
-            or datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")) < start
-        ):
-            continue
-        if row["status"] == "completed":
-            # The separate workflow_run trigger owns all terminal failures.
-            return None
-        if row["status"] != "in_progress":
-            return f"{phase} shift still queued or waiting"
-        if not started(row["id"]):
-            return f"{phase} shift stalled during startup"
-        return None
-    return f"{phase} shift missing"
+def problem(phase, day):
+    # Successful idle clock runs do not prove that a worker reached the feed.
+    item = receipt(phase, day)
+    _, due, end = shift_window(phase, day)
+    label = f"{phase} shift for session {day.date()} ({due:%H:%M}–{end:%H:%M} UTC)"
+    if item is None:
+        return f"{label} missing. GitHub may have delayed or dropped scheduled starts."
+    if not started(item["workflow_run"]["id"], phase):
+        return f"{label} stalled during startup."
+    created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+    if created >= due:
+        return f"{label} had a late start at {created:%H:%M} UTC. Earlier alerts may have been missed."
+    return None
 
 
 def summary(now, rows):
@@ -164,11 +184,11 @@ def inspect(mode, now):
         print("Signal workflow is active.")
         print(json.dumps(summary(now, runs(now - PERIOD)), indent=2))
         return None
-    start = expected(mode, now)
-    if start is None:
+    day = expected(mode, now)
+    if day is None:
         return "Watchdog arrived outside the expected schedule"
-    print(f"Checking {mode} shift scheduled at {start.isoformat()}")
-    return problem(mode, start, runs(start))
+    print(f"Checking {mode} shift for {day.date()}")
+    return problem(mode, day)
 
 
 def main(mode):

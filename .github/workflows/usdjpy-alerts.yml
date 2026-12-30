@@ -1,28 +1,55 @@
 name: USDJPY demo signals
-run-name: USDJPY ${{ github.event.schedule == '37 21 * * 1-4' && 'early' || github.event.schedule == '43 1 * * 2-5' && 'late' || inputs.mode }}
+run-name: USDJPY ${{ inputs.mode || 'clock' }}
 on:
   schedule:
-    # UTC. Overlap for warm-up and first-touch reconciliation.
-    - cron: '37 21 * * 1-4'
-    - cron: '43 1 * * 2-5'
+    # Use actual arrival time. The lead-in covers hours of GitHub cron lag.
+    - cron: '17,47 13-23 * * 1-4'
+    - cron: '17,47 0-2 * * 2-5'
   workflow_dispatch:
     inputs:
       mode:
-        description: Connectivity check or one Discord test (no live trades)
+        description: Check, send a Discord test or recover missing demo workers now
         type: choice
         default: check
         required: true
-        options: [check, test-discord]
+        options: [check, test-discord, recover]
 permissions:
   contents: read
   actions: read
-concurrency:
-  group: usd-jpy-alerts-${{ github.event.schedule || inputs.mode }}
-  cancel-in-progress: false
-
 jobs:
-  signals:
+  route:
     if: github.ref == 'refs/heads/main' && github.repository == 'eddoonn/session-liquidity-lab'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      phases: ${{ steps.plan.outputs.phases }}
+      session: ${{ steps.plan.outputs.session }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            signal_schedule.py
+            signal_health.py
+          sparse-checkout-cone-mode: false
+      - name: Select missing shifts using the current UTC time
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 signal_schedule.py plan
+
+  signals:
+    needs: route
+    if: needs.route.outputs.phases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(needs.route.outputs.phases) }}
+    name: USDJPY ${{ matrix.mode }}
+    concurrency:
+      group: usd-jpy-alerts-${{ needs.route.outputs.session }}-${{ matrix.mode }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 345
     steps:
@@ -37,28 +64,34 @@ jobs:
       - name: Install monitor dependencies
         run: python -m pip install --disable-pip-version-check -r signal-requirements.txt cryptography==51.0.1
       - name: Offline checks
-        run: python -m unittest test_signals test_cloud test_health test_exits test_retest
+        run: python -m unittest test_signals test_cloud test_health test_exits test_retest test_schedule
+      - name: Check shift ownership under the concurrency lock
+        id: claim
+        if: matrix.mode == 'early' || matrix.mode == 'late'
+        env:
+          MODE: ${{ matrix.mode }}
+          SESSION: ${{ needs.route.outputs.session }}
+          GH_TOKEN: ${{ github.token }}
+        run: python signal_schedule.py claim
+      - name: Record the worker start for duplicate prevention and health checks
+        if: steps.claim.outputs.receipt != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.claim.outputs.receipt }}
+          path: ${{ runner.temp }}/startup.txt
+          if-no-files-found: error
+          retention-days: 2
       - name: Watch quotes or verify connectivity
         id: watcher
+        if: steps.claim.outputs.receipt != '' || matrix.mode == 'check' || matrix.mode == 'test-discord'
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           SIGNAL_STATE_KEY: ${{ secrets.SIGNAL_STATE_KEY }}
           GH_TOKEN: ${{ github.token }}
-          WHEN: ${{ github.event.schedule }}
-          MODE: ${{ inputs.mode }}
-        run: |
-          case "$WHEN" in
-            '37 21 * * 1-4') mode=early ;;
-            '43 1 * * 2-5')  mode=late ;;
-            '') case "$MODE" in
-                  check|test-discord) mode="$MODE" ;;
-                  *) exit 1 ;;
-                esac ;;
-            *) exit 1 ;;
-          esac
-          python -u signal_cloud.py "$mode"
+          MODE: ${{ matrix.mode }}
+        run: python -u signal_cloud.py "$MODE"
       - name: Transfer encrypted position record
-        if: always() && steps.watcher.outputs.artifact != '' && (github.event.schedule == '37 21 * * 1-4' || inputs.mode == 'check')
+        if: always() && steps.watcher.outputs.artifact != '' && (matrix.mode == 'early' || matrix.mode == 'check')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.watcher.outputs.artifact }}
@@ -67,7 +100,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Verify synthetic transfer and simulated exit without posting
-        if: inputs.mode == 'check'
+        if: matrix.mode == 'check'
         env:
           SIGNAL_STATE_KEY: ${{ secrets.SIGNAL_STATE_KEY }}
           GH_TOKEN: ${{ github.token }}

@@ -5,7 +5,7 @@ on:
     branches: [main]
     types: [completed]
   schedule:
-    # Allow 17 and 31 minutes for startup, before 22:00 and the 02:45 handoff.
+    # Verify the worker itself, independently of successful idle clock runs.
     - cron: '54 21 * * 1-4'
     - cron: '14 2 * * 2-5'
     - cron: '17 12 * * 0'
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 -m unittest test_health
+      - run: python3 -m unittest test_health test_schedule
       - id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,7 +68,8 @@ jobs:
     needs: [inspect, report]
     if: >-
       always() && github.repository == 'eddoonn/session-liquidity-lab' && github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule' &&
+      ((github.event_name == 'workflow_run' &&
+        (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.display_title == 'USDJPY recover') &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
         github.event.workflow_run.conclusion != 'success') ||
        (github.event_name == 'schedule' &&
