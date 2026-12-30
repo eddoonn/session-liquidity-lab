@@ -77,6 +77,8 @@ def expected(phase, now):
 
 
 def receipt_name(phase, day):
+    if phase == "queued":
+        return f"usdjpy-queued-{day.date()}"
     return f"usdjpy-start-{phase}-{day.date()}"
 
 
@@ -101,7 +103,23 @@ def started(run_id, phase):
         and step["status"] in {"in_progress", "completed"}
         and step.get("conclusion") != "skipped"
         for job in api(f"actions/runs/{int(run_id)}/jobs")["jobs"]
-        if job["name"] == f"USDJPY {phase}"
+        if job["name"] in {f"USDJPY {phase}", f"USDJPY {phase} / worker"}
+        for step in job.get("steps", [])
+    )
+
+
+def no_setups(day):
+    # Require an explicit result from this session's completed early worker.
+    # The absence of a trade, a booking, or a green workflow alone proves nothing.
+    item = receipt("early", day)
+    if not item:
+        return False
+    run_id = int(item["workflow_run"]["id"])
+    return any(
+        step["name"] == "Confirm session excluded by both filters"
+        and step.get("conclusion") == "success"
+        for job in api(f"actions/runs/{run_id}/jobs")["jobs"]
+        if job["name"] == "USDJPY early / worker" and job.get("conclusion") == "success"
         for step in job.get("steps", [])
     )
 
@@ -112,11 +130,15 @@ def problem(phase, day):
     _, due, end = shift_window(phase, day)
     label = f"{phase} shift for session {day.date()} ({due:%H:%M}–{end:%H:%M} UTC)"
     if item is None:
+        if phase == "late" and no_setups(day):
+            return f"{label} missing. The early worker confirmed neither setup qualified. No entry was due."
         return f"{label} missing. GitHub may have delayed or dropped scheduled starts."
     if not started(item["workflow_run"]["id"], phase):
         return f"{label} stalled during startup."
     created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
     if created >= due:
+        if no_setups(day):
+            return f"{label} had a late start at {created:%H:%M} UTC. Neither setup qualified. No entry was due."
         return f"{label} had a late start at {created:%H:%M} UTC. Earlier alerts may have been missed."
     return None
 

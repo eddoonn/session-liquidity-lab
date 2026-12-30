@@ -73,6 +73,32 @@ class Health(unittest.TestCase):
                 }
                 self.assertEqual(health.started(42, "early"), expected)
                 self.assertFalse(health.started(42, "late"))
+                get.return_value["jobs"][0]["name"] = "USDJPY early / worker"
+                self.assertEqual(health.started(42, "early"), expected)
+
+    def test_warning_only_rules_out_entry_with_verified_filter_result(self):
+        def lookup(phase, day):
+            return {"workflow_run": {"id": 42}} if phase == "early" else None
+
+        step = {
+            "name": "Confirm session excluded by both filters",
+            "conclusion": "success",
+        }
+        job = {
+            "name": "USDJPY early / worker",
+            "steps": [step],
+            "conclusion": "success",
+        }
+        with (
+            patch("signal_health.receipt", side_effect=lookup),
+            patch("signal_health.api", return_value={"jobs": [job]}),
+        ):
+            self.assertIn("No entry was due", health.problem("late", D))
+            step["conclusion"] = "skipped"
+            self.assertNotIn("No entry was due", health.problem("late", D))
+            job["conclusion"] = "failure"
+            step["conclusion"] = "success"
+            self.assertNotIn("No entry was due", health.problem("late", D))
 
     def test_summary_only_aggregates_public_results(self):
         events = [

@@ -164,6 +164,7 @@ def watch(hook, phase, root, transfer, token=""):
     stop = WindowStop(end)
     guard = QuoteGuard(hook, phase, max(utc(), day + 22 * HOUR))
     healthy = False
+    no_setups = False
     previous = None
     if early:
         transfer.save(None)
@@ -212,7 +213,7 @@ def watch(hook, phase, root, transfer, token=""):
         track(book, ws)
 
     def emit(kind, x):
-        nonlocal healthy, previous
+        nonlocal healthy, previous, no_setups
         if kind == "status":
             if x.startswith("Not armed"):
                 if previous != "retry":
@@ -220,6 +221,9 @@ def watch(hook, phase, root, transfer, token=""):
                 previous = "retry"
                 healthy = False
             elif x.startswith("No eligible"):
+                # Before 02:45 both setups are still within their entry windows.
+                # A later worker cannot make the same inference after 03:00.
+                no_setups = early and day + 22 * HOUR <= utc() < handoff
                 healthy = True
                 stop.set()
             elif x.startswith("Armed"):
@@ -283,6 +287,7 @@ def watch(hook, phase, root, transfer, token=""):
     if not healthy:
         raise SystemExit("Worker ended without confirmed quote coverage.")
     print("Window complete.", flush=True)
+    return no_setups
 
 
 def probe(transfer, verify):
@@ -360,7 +365,12 @@ def main():
                 print("Report freshness warning.", result, flush=True)
             if day is None:
                 raise SystemExit("Outside the scheduled window.")
-            watch(hook, mode, Path(tmp), configure(day), os.environ.pop("GH_TOKEN", ""))
+            clear = watch(
+                hook, mode, Path(tmp), configure(day), os.environ.pop("GH_TOKEN", "")
+            )
+            if clear and "GITHUB_OUTPUT" in os.environ:
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                    print("clear=true", file=out)
 
 
 if __name__ == "__main__":

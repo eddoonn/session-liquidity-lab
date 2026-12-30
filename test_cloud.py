@@ -21,6 +21,18 @@ def hit(at):
 
 
 class Cloud(unittest.TestCase):
+    def test_only_early_can_prove_both_filters_failed(self):
+        def simulated(root, mode, emit, stop, on_entry):
+            emit("status", "No eligible setup left for this session")
+
+        with (
+            patch("signal_cloud.monitor", side_effect=simulated),
+            patch("signal_cloud.utc", return_value=D + 23 * HOUR),
+            patch("signal_cloud.notify") as send,
+        ):
+            self.assertTrue(watch(FAKE, "early", None, Mock()))
+            send.assert_not_called()
+
     def test_feed_loss_warns_once_then_recovers_on_fresh_price(self):
         start = D + 22 * HOUR
         send = Mock(return_value="Discord accepted the message")

@@ -1,6 +1,7 @@
 """Select the USD/JPY demo workers by actual UTC arrival, independent of cron lag."""
 
 import json
+import math
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,7 @@ from pathlib import Path
 from signal_health import receipt, receipt_name, shift_window
 
 TEST_MODES = ("check", "test-discord")
+TIMERS = (480, 240, 120, 60, 30)
 
 
 def session_day(now):
@@ -25,12 +27,32 @@ def can_start(phase, session, now):
 
 
 def plan(now, mode="recover"):
+    """One afternoon arrival can arrange both starts, even if every night cron is lost."""
+    day = session_day(now)
     if mode in TEST_MODES:
-        return [mode]
+        return [{"mode": mode, "timers": []}]
     if mode != "recover":
         raise ValueError("Unexpected dispatch mode")
-    session = str(session_day(now).date())
-    return [phase for phase in ("early", "late") if can_start(phase, session, now)]
+    if day.weekday() >= 4 or now < day.replace(hour=13):
+        return []
+    queued = receipt("queued", day)
+    jobs = []
+    for phase in ("early", "late"):
+        start, due, end = shift_window(phase, day)
+        if now >= end or receipt(phase, day):
+            continue
+        # A booking never counts as coverage. Retry directly if the worker has
+        # not checked in near its deadline, even if its timers are still waiting.
+        grace = timedelta(minutes=17 if phase == "early" else 40)
+        if queued and now < due - grace:
+            continue
+        # Round up in half hours. Each environment runs at most once per shift.
+        delay = max(0, math.ceil((start - now) / timedelta(minutes=30))) * 30
+        timers = [n for n in TIMERS if delay // n % 2]
+        if sum(timers) != delay:
+            raise ValueError("Outside timer range")
+        jobs.append({"mode": phase, "timers": timers})
+    return jobs
 
 
 def output(**values):
@@ -48,6 +70,12 @@ def main(command):
         print(
             f"{now.isoformat()} UTC session {day.date()} • {phases or 'No unclaimed shift due'}"
         )
+        if any(job["timers"] for job in phases):
+            name = receipt_name("queued", day)
+            Path(os.environ["RUNNER_TEMP"], "queued.txt").write_text(
+                f"{name} {now.isoformat()}\n", encoding="utf-8"
+            )
+            output(booking=name)
         output(phases=json.dumps(phases), session=day.date())
     elif command == "claim":
         # The job holds the per-session, per-shift concurrency lock here. Recheck

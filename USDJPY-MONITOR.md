@@ -32,14 +32,16 @@ The first worker passes any remaining positions to the second through an encrypt
 
 The early worker can start from 21:10 UTC Monday–Thursday for the 22:00 opening. The late worker can start from 01:27 UTC Tuesday–Friday and takes over at 02:45 UTC. Both can finish early when no trades or eligible setups remain.
 
-GitHub has delivered scheduled runs more than six hours late. To allow for delays, a small clock job is scheduled every 30 minutes at :17 and :47, from 13:17 through 02:47 UTC. Each arrival uses the actual UTC time. Outside a shift or after a worker has started, the job skips the monitor. Only the current session can start. A successful clock run alone does not establish coverage.
+GitHub has delivered scheduled runs more than six hours late. A small clock job is scheduled every 30 minutes at :17 and :47, from 13:17 through 02:47 UTC. The first arrival can queue both shifts in advance. Each uses GitHub environment wait timers in combinations of 30, 60, 120, 240 and 480 minutes, with the repository environments named `usdjpy-demo-wait-<minutes>`. These environments contain no secrets. The timer jobs have no repository permissions. Both shifts belong to the same session and can start independently even if there are no further cron arrivals overnight.
+
+The scheduler rounds each delay up to the next half hour. If a worker is still missing from 21:43 or 02:05 UTC, subsequent arrivals attempt direct recovery. The start time and session date are rechecked after the timers and before the feed starts. A booking, a timer or a successful clock job alone does not establish coverage. Check the worker's **Watch quotes or verify connectivity** step.
 
 Each worker holds a separate GitHub concurrency lock and checks again before posting a two-day startup record containing only its shift, session date and time. The watchdog checks this record and the quote step. The encrypted position handoff remains separate. An interrupted worker that already claimed its shift does not automatically restart, to avoid duplicate alerts. Review that run and any open demo positions manually.
 
 | Event | Discord behavior |
 | --- | --- |
 | Scheduled signal run fails, times out or is cancelled | A separate workflow sends a warning with a link to the run when GitHub reports its completion. |
-| Signal schedule disabled, shift missing, delayed or stuck in setup | The 21:54 and 02:14 UTC checks warn if a worker is missing or started after its coverage deadline. A delayed check can also report a gap after the session. |
+| Signal schedule disabled, shift missing, delayed or stuck in setup | The 21:54 and 02:14 UTC checks warn if a worker is missing or started after its coverage deadline. A delayed check can also report a gap after the session. Warnings can confirm no entry was due only after a successful early worker explicitly verified that both filters excluded the session. |
 | No usable quotes for five minutes while monitoring | The worker warns once per interruption and checks for recovery every 15 seconds. Holidays and market closures can also cause this warning. |
 | Market data returns | The worker reports recovery when it sees fresh quotes again while monitoring. A missed entry is never sent as a fresh one. |
 | Scheduled health check or report fails | The health workflow attempts to send its own warning. |
@@ -56,6 +58,6 @@ The Monday signal worker checks the snapshot separately. A missing, unreadable o
 ## Controls
 
 - Run **audit** under **USDJPY monitor health** to read workflow status and run counts without posting to Discord. Counts include idle clock runs.
-- Run **recover** under **USDJPY demo signals** to start any due, unclaimed worker immediately. The same time checks, first-touch suppression and encrypted handoff apply. This can send real demo alerts for new signals. It cannot recover past entries or bypass a missing position record.
+- Run **recover** under **USDJPY demo signals** from 13:00 UTC to queue the current session or recover an unclaimed worker. The same time checks, first-touch suppression and encrypted handoff apply. This can send real demo alerts for new signals. It cannot recover past entries or bypass a missing position record.
 - Run **check** under **USDJPY demo signals** to check the market feed, Discord destination, encrypted transfer, experimental retest and simulated exits without posting. **test-discord** sends a real test message.
 - To pause alerts intentionally, disable **USDJPY monitor health** first, then **USDJPY demo signals** and cancel ongoing runs. To resume enable both and run **audit**. The Windows popup app is independent.
