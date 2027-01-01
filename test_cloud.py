@@ -6,18 +6,147 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pandas as pd
 
-from signal_cloud import HANDOFF, QuoteGuard, alert_message, owner, watch, window
+from signal_cloud import (
+    HANDOFF,
+    QuoteGuard,
+    alert_message,
+    holiday_closed,
+    owner,
+    watch,
+    window,
+)
 from signal_delivery import delivery, valid_hook
 from signals import DAY, HOUR, MODES, trigger
 
 D = pd.Timestamp("2026-12-21", tz="UTC")
 AT = D + HANDOFF
 FAKE = "https://discord.com/api/webhooks/1234567/" + "x" * 38
+NYE = pd.Timestamp("2026-12-31", tz="UTC")
 
 
 def hit(at):
     p = {"atr": 0.25, "ny_ratio": 1.3, "atr_ratio": 1.35, "buy": 149.0, "sell": 151.0}
     return trigger(p, D, (at, 151.0, 151.01), MODES[0], at)
+
+
+class Holiday(unittest.TestCase):
+    def test_valid_reference_prevents_later_outage_from_being_excused(self):
+        def simulated(root, mode, emit, stop, on_entry):
+            emit("plan", {})
+            emit("status", "Not armed · socket unavailable")
+
+        with (
+            patch("signal_cloud.utc", return_value=self.now),
+            patch("signal_cloud.monitor", side_effect=simulated),
+            patch("signal_cloud.holiday_closed", return_value=True) as closed,
+            self.assertRaisesRegex(SystemExit, "without confirmed quote coverage"),
+        ):
+            watch(FAKE, "early", None, Mock())
+        closed.assert_not_called()
+
+    def setUp(self):
+        self.now = NYE + 22 * HOUR + pd.Timedelta(minutes=2)
+        self.status = {
+            "status": 0,
+            "data": {"status": "CLOSE"},
+            "responsetime": self.now.isoformat(),
+        }
+        self.tick = {
+            "symbol": "USD_JPY",
+            "status": "CLOSE",
+            "timestamp": self.now.isoformat(),
+        }
+        self.old = pd.DataFrame(
+            {"open": [150.0], "high": [151.0], "low": [149.0], "close": [150.0]},
+            index=[NYE + 21 * HOUR - pd.Timedelta(minutes=1)],
+        )
+
+    def verify(self, day=NYE, now=None, later=None):
+        responses = [Mock(), Mock()]
+        responses[0].json.return_value = self.status
+        responses[1].json.return_value = {"status": 0, "data": [self.tick]}
+        later = self.old.iloc[:0] if later is None else later
+        with (
+            patch("signal_cloud.requests.get", side_effect=responses),
+            patch("signal_cloud.History") as history,
+        ):
+            history.return_value.bars.side_effect = lambda date, side, fresh: (
+                self.old if date == day else later
+            )
+            return holiday_closed(day, now if now is not None else self.now, None)
+
+    def test_fresh_closed_service_and_instrument_and_missing_reference_hour(self):
+        self.assertTrue(self.verify())
+        self.assertFalse(self.verify(now=NYE + 22 * HOUR))
+        self.assertFalse(self.verify(day=D, now=D + 23 * HOUR))
+        self.assertFalse(self.verify(now=self.now + HOUR))
+        bar = self.old.copy()
+        bar.index = [NYE + 21 * HOUR]
+        self.assertFalse(self.verify(later=bar))
+        self.tick["status"] = "OPEN"
+        self.assertFalse(self.verify())
+        self.tick["status"] = "CLOSE"
+        self.status["data"]["status"] = "MAINTENANCE"
+        self.assertFalse(self.verify())
+
+    def test_errors_and_missing_evidence_do_not_suppress_outages(self):
+        import requests
+
+        with patch("signal_cloud.requests.get", side_effect=requests.Timeout):
+            self.assertFalse(holiday_closed(NYE, self.now, None))
+        self.old = self.old.iloc[:0]
+        self.assertFalse(self.verify())
+        self.status["responsetime"] = "not a timestamp"
+        self.assertFalse(self.verify())
+
+    def test_both_workers_finish_without_discord_for_confirmed_closure(self):
+        transfer = Mock(claimed=False)
+        transfer.fetch.return_value = None
+
+        def simulated(root, mode, emit, stop, on_entry):
+            emit("status", "Not armed · Market closed or feed in maintenance")
+            self.assertTrue(stop.is_set())
+
+        with (
+            patch("signal_cloud.utc", return_value=self.now) as clock,
+            patch("signal_cloud.monitor", side_effect=simulated) as monitor,
+            patch("signal_cloud.holiday_closed", return_value=True),
+            patch("signal_cloud.notify") as send,
+        ):
+            self.assertFalse(watch(FAKE, "early", None, transfer))
+            transfer.save.assert_called_once_with(None)
+            clock.return_value = NYE + 26 * HOUR
+            self.assertFalse(watch(FAKE, "late", None, transfer, "token"))
+            transfer.fetch.assert_called_once()
+            monitor.assert_called_once()
+            send.assert_not_called()
+
+    def test_prior_positions_and_missing_handoffs_are_never_skipped(self):
+        for prior in [Mock(), SystemExit("unavailable")]:
+            transfer = Mock(claimed=False)
+            transfer.fetch.side_effect = [prior]
+            with (
+                patch("signal_cloud.utc", return_value=NYE + 26 * HOUR),
+                patch("signal_cloud.holiday_closed", return_value=True),
+                patch(
+                    "signal_cloud.monitor",
+                    side_effect=RuntimeError("regular monitoring"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "regular monitoring"),
+            ):
+                watch(FAKE, "late", None, transfer)
+
+    def test_unconfirmed_closure_is_still_a_failed_run(self):
+        def simulated(root, mode, emit, stop, on_entry):
+            emit("status", "Not armed · missing quotes")
+
+        with (
+            patch("signal_cloud.utc", return_value=self.now),
+            patch("signal_cloud.monitor", side_effect=simulated),
+            patch("signal_cloud.holiday_closed", return_value=False),
+            self.assertRaisesRegex(SystemExit, "without confirmed quote coverage"),
+        ):
+            watch(FAKE, "early", None, Mock())
 
 
 class Cloud(unittest.TestCase):

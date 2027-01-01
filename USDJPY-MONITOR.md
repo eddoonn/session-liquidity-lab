@@ -42,12 +42,15 @@ Each worker holds a separate GitHub concurrency lock and checks again before pos
 | --- | --- |
 | Scheduled signal run fails, times out or is cancelled | A separate workflow sends a warning with a link to the run when GitHub reports its completion. |
 | Signal schedule disabled, shift missing, delayed or stuck in setup | The 21:54 and 02:14 UTC checks warn if a worker is missing or started after its coverage deadline. A delayed check can also report a gap after the session. Warnings can confirm no entry was due only after a successful early worker explicitly verified that both filters excluded the session. |
-| No usable quotes for five minutes while monitoring | The worker warns once per interruption and checks for recovery every 15 seconds. Holidays and market closures can also cause this warning. |
+| No usable quotes for five minutes while monitoring | The worker warns once per interruption and checks for recovery every 15 seconds. Unconfirmed closures and maintenance still count as interruptions. |
+| Verified Christmas or New Year closure before the reference hour | The worker logs the reason and finishes without sending a feed warning or creating an entry. The late worker requires an authenticated empty handoff first. |
 | Market data returns | The worker reports recovery when it sees fresh quotes again while monitoring. A missed entry is never sent as a fresh one. |
 | Scheduled health check or report fails | The health workflow attempts to send its own warning. |
 | No qualifying setup or no price touch | No entry alert is expected. |
 
 Check the linked run when a warning arrives. Delivery depends on GitHub Actions and Discord. A GitHub outage, a disabled health workflow or a broken webhook can prevent the warning itself. GitHub can [delay or drop scheduled jobs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+
+For sessions beginning on 24 or 31 December UTC, the monitor checks for the pattern in [GMO’s year-end schedule](https://coin.z.com/jp/news/2026/12/16905/). After 22:01 UTC, both the service and the USD/JPY ticker must report a fresh `CLOSE`. Both bid and ask histories must end at 20:58 or 20:59 UTC with no later candles. That leaves no 21:59 close for computing the entry levels. Once the monitor has valid levels, later feed interruptions still trigger warnings. The monitor never infers a closure from the date alone.
 
 ## Repository activity
 

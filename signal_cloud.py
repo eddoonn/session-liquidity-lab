@@ -24,11 +24,15 @@ from signals import (
     MAX_AGE,
     MIN,
     MODES,
+    REST,
     History,
     monitor,
     stream,
     trigger,
     utc,
+)
+from signals import (
+    check as validate_bars,
 )
 
 HANDOFF = DAY + 2 * HOUR + 45 * MIN
@@ -67,6 +71,63 @@ def alert_message(rows):
     )
 
 
+def holiday_closed(day, now, root):
+    """Only excuse a confirmed year-end closure that prevents a valid setup.
+
+    GMO's published New Year window: https://coin.z.com/jp/news/2026/12/16905/
+    A calendar date, empty history or a temporary CLOSE alone is insufficient.
+    """
+    if (day.month, day.day) not in {(12, 24), (12, 31)} or now < day + 22 * HOUR + MIN:
+        return False
+
+    def snapshot(endpoint):
+        response = requests.get(REST + endpoint, timeout=(3, 5), allow_redirects=False)
+        response.raise_for_status()
+        data = response.json()
+        if data["status"] != 0:
+            raise ValueError("Provider status unavailable")
+        return data
+
+    def fresh(value):
+        stamp = pd.Timestamp(value)
+        return stamp.tz is not None and abs(now - stamp) <= MIN
+
+    try:
+        state = snapshot("/status")
+        if state["data"]["status"] != "CLOSE" or not fresh(state["responsetime"]):
+            return False
+        quotes = [q for q in snapshot("/ticker")["data"] if q["symbol"] == "USD_JPY"]
+        if (
+            len(quotes) != 1
+            or quotes[0]["status"] != "CLOSE"
+            or not fresh(quotes[0]["timestamp"])
+        ):
+            return False
+        # The strategy needs the 21:59 UTC close. Verify real quotes leading up to
+        # the holiday, then no reference-hour or session quotes on either side.
+        history = History(root)
+        cutoff = day + 21 * HOUR
+        for side in ("BID", "ASK"):
+            before = history.bars(day, side, fresh=True)
+            after = history.bars(day + DAY, side, fresh=True)
+            if before.empty or not cutoff - 2 * MIN <= before.index.max() < cutoff:
+                return False
+            validate_bars(before)
+            if not after.loc[cutoff:].empty:
+                return False
+        return True
+    except (
+        requests.RequestException,
+        RuntimeError,
+        KeyError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ):
+        return False
+
+
 def check(hook, root):
     # Do not print responses, identifiers, the webhook URL or exception details.
     try:
@@ -98,6 +159,12 @@ def check(hook, root):
         ]:
             raise SystemExit("Unexpected public feed response")
         print("USD/JPY WebSocket connected. Market", msg["status"], flush=True)
+    now = utc()
+    if msg["status"] == "CLOSE" and holiday_closed(now.normalize() - DAY, now, root):
+        print(
+            "Verified year-end FX closure against GMO status, ticker and bid/ask history.",
+            flush=True,
+        )
 
 
 class WindowStop(threading.Event):
@@ -166,8 +233,23 @@ def watch(hook, phase, root, transfer, token=""):
     healthy = False
     no_setups = False
     previous = None
+    next_check = day + 22 * HOUR + MIN
     if early:
         transfer.save(None)
+    elif holiday_closed(day, utc(), root):
+        # Only an authenticated empty handoff lets the second worker stand down.
+        # If it isn't available yet, retain the usual mandatory handoff at 02:45.
+        try:
+            prior = transfer.fetch(token, timeout=0)
+        except SystemExit:
+            pass
+        else:
+            if prior is None and not transfer.claimed:
+                print(
+                    "GMO holiday closure confirmed. No open trade in handoff.",
+                    flush=True,
+                )
+                return False
 
     def heartbeat():
         guard.last = utc()
@@ -213,9 +295,24 @@ def watch(hook, phase, root, transfer, token=""):
         track(book, ws)
 
     def emit(kind, x):
-        nonlocal healthy, previous, no_setups
+        nonlocal healthy, previous, no_setups, next_check
+        if kind == "plan":
+            # A valid reference was already frozen. A subsequent interruption
+            # is a real coverage problem, including on holiday dates.
+            next_check = None
         if kind == "status":
             if x.startswith("Not armed"):
+                now = utc()
+                if early and next_check is not None and now >= next_check:
+                    next_check = now + MIN
+                    if holiday_closed(day, now, root):
+                        print(
+                            "GMO holiday closure confirmed. No valid reference hour.",
+                            flush=True,
+                        )
+                        healthy = True
+                        stop.set()
+                        return
                 if previous != "retry":
                     print("Live feed or history not ready. Reconnecting.", flush=True)
                 previous = "retry"
